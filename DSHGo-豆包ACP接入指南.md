@@ -1,82 +1,81 @@
 # DSH Go 接入豆包 CLI（自定义 ACP Agent）指南
 
-> 2026-12-28 · 豆包 CLI 2.42.1 已原生支持 Linux ARM64（`linux-arm64` 制品），直接装进 DSH Go 的 aarch64 Ubuntu 容器，不需要 box64。
-> 接入方式：DSH Go「自定义 Agent（ACP 后端）」→ `doubao acp serve`。登录用手机豆包 App 扫码，走豆包账号额度，**不用 API Key**。
+> 2026-12-28 · 实测在手机本机 DSH Go 引擎（Ubuntu 24.04 aarch64 PRoot 容器）跑通。
+> 豆包 CLI 2.42.1 原生支持 Linux ARM64；用 `doubao acp serve` 在 DSH Go「自定义 Agent」里注册，豆包 App 扫码登录，走豆包账号额度，**不用 API Key**。
 
 ## 原理
 
-- 豆包 CLI `@bytedance/doubao-cli` 2.42.1：`os: linux`、`cpu: arm64`，安装脚本按 `process.arch` 自动选 `doubao-cli-2.42.1-linux-arm64-signed.tar.gz`（sha256 `88235f254b238b5fcc3c5424eaf89fa3917bc966bae6b9ee33102e57e21c2f76`）。
-- 豆包 CLI 自带 agent loop、本地文件操作和命令执行工具；ACP 模式 `doubao acp serve` 通过 stdio 说 ACP v1。
+- 豆包 CLI `@bytedance/doubao-cli` 2.42.1：`os: linux`、`cpu: arm64`，安装脚本按 `process.arch` 自动选 `doubao-cli-2.42.1-linux-arm64-signed.tar.gz`。
+- 豆包 CLI 自带 agent loop、本地文件操作和命令执行工具；`doubao acp serve` 通过 stdio 说 ACP v1。
 - DSH Go「自定义 Agent」页面：任何支持 ACP 的命令行 agent 都能加进来，在这台主机上运行；只存 `label`、`command`、`args`，不拼 shell。
-- DSH Go 的「模型渠道」不用配：豆包 CLI 用登录态 + 豆包账号额度，不走渠道。
+- DSH Go 的「模型渠道」不用配：豆包 CLI 用登录态 + 豆包账号额度。
 
 ## 1. 在 DSH Go 终端里安装
 
-打开 DSH Go → 全部功能 → 终端（跑在手机本机的 Ubuntu aarch64 容器里）。
+全部功能 → 终端（跑在手机本机的 Ubuntu aarch64 容器里）。
 
 ```bash
-# 依赖（容器已自带 node >= 18 可跳过）
 apt update && apt install -y nodejs npm curl
-node -v   # 需要 >= v18
+node -v   # 需要 >= 18
 
-# 安装豆包 CLI（npmmirror 加速；postinstall 会从豆包 CDN 拉 linux-arm64 制品并用 curl 下载）
 npm config set registry https://registry.npmmirror.com
 npm install -g @bytedance/doubao-cli --foreground-scripts
-
-# 验证
 doubao --version   # doubao 2.42.1
-which doubao       # 一般是 /usr/local/bin/doubao
 ```
 
-## 2. 扫码登录（走豆包账号额度）
+补系统库（容器最小系统缺 NSS/GLib，不补会报 `[AhaNet] initialization failed: TNet load`，共享服务一启动就退）：
 
 ```bash
-doubao login --qr=small
-doubao auth status --verify
+apt install -y libnss3 libnspr4 libglib2.0-0t64
+ldd ~/.local/share/doubao_cli/app/current/libsscronet.so | grep -c "not found"   # 应为 0
 ```
 
-- 终端里打印二维码 → 手机豆包 App 扫码确认。
-- 扫不出来换 `doubao login --qr=full`，或 `doubao login --qr=png` 会输出临时 PNG 路径（用文件管理器打开再扫）。
-- `doubao model list` 可看当前账号可用模型；`--model` / `--effort` 可指定。
-
-## 3. 先确认它能在容器里干活
+## 2. 登录
 
 ```bash
-doubao -p "执行 uname -m 并告诉我当前目录有哪些文件"
+doubao login --qr=png
 ```
 
-## 4. 接进 DSH Go：自定义 Agent（ACP 后端）
-
-1. DSH Go →「外部 Agent / Agent 设置」→「自定义 Agent」（副标题：任何支持 ACP 的命令行 agent 都能加进来，在这台主机上运行）
-2. 点「添加 Agent」：
-   - 名称：`豆包`
-   - 命令：`doubao acp serve --permission-mode auto`
-   （界面把一行按空格拆成 command + args；路径有空格用引号；检测失败时改用绝对路径 `/usr/local/bin/doubao acp serve --permission-mode auto`）
-3. 保存后 DSH Go 会探测这个命令，通过后新建对话选「豆包」这个后端。
-4. 权限模式 `--permission-mode`：`default` 默认 / `auto` 自动少确认 / `plan` 计划模式 / `bypass_permissions` 或 `-y` 全放行（等于 `--dangerously-bypass-approvals-and-sandbox`，慎用）。
-5. 其他参数：`-C /root` 指定默认工作目录；`--skill-dir 目录` 额外加载本地技能；`--model`、`--effort` 选模型/推理强度。
-
-## 5. 让豆包能真正动手（工具）
-
-DSH Go 本机引擎跑在手机的 Ubuntu 上，是 PRoot（用户态）容器：里面的 root 是容器里的 root，**不是真机 root**。豆包 CLI 的 shell 工具就在这个容器里执行。要碰真机/系统：
+终端太窄（<60 列）时 `--qr=small` 会失败，所以用 png。拿到输出里的 `QR_IMAGE=...` 路径后，在另一个终端页签：
 
 ```bash
-apt install -y android-tools-adb android-tools-fastboot python3 git unzip
+cp <QR_IMAGE 路径> ~/workspace/qr.png
+python3 -m http.server 8765 --directory ~/workspace
 ```
 
-- 手机开无线调试：`adb connect 127.0.0.1:<端口>`（端口看无线调试页）。
-- 真机已 root（KSU）并已给 shell 授权时：`adb shell su -c "命令"` 就能动系统文件和 KSU 模块目录 `/data/adb/modules`。
-- 或让豆包写脚本，用 `doubao -p "..."` 跑。
+手机浏览器开 `http://127.0.0.1:8765/qr.png` → 截图 → 豆包 App → 扫一扫 → 相册选截图 → 确认。
+二维码几分钟就过期（过期重跑），扫完 `Ctrl+C` 关掉 http 服务。
 
-## 6. 备选用法（不走 ACP）
+验证：
 
-- 容器终端直接 `doubao`（TUI 交互）或 `doubao -p "..."`（单次任务）。
-- 续聊：`doubao -c -p "..."`（当前目录最近会话）/ `doubao --resume <会话ID> -p "..."`。
+```bash
+doubao auth status --verify   # 登录成功，账号已通过验证
+```
 
-## 7. 常见问题
+## 3. 注册到 DSH Go
 
-- npm 慢/失败：`npm config set registry https://registry.npmmirror.com`；postinstall 下载地址 `lf-flow-web-cdn.doubao.com`，需要 curl。
-- `doubao: command not found`：`npm prefix -g` 看全局 bin 是否在 PATH，直接把绝对路径填到 DSH 自定义 Agent 命令里。
-- DSH 检测自定义 Agent 不通过：先跑 `doubao acp serve --help`，再 `doubao auth status` 确认已登录，最后用绝对路径。
-- 登录失效：重新 `doubao login`。
-- 额度：登录态即豆包账号额度，无需 API Key。
+「外部 Agent / Agent 设置」→「自定义 Agent」→「添加 Agent」：
+
+- 名称：`豆包`
+- 命令：`doubao acp serve --permission-mode auto`
+
+保存后新建对话，顶部后端显示「豆包」。实测能调工具：让它 `跑 uname -m 看看，再列一下当前目录的文件`，它会返回 `已完成 · 2 次工具调用` 并给出结果。
+
+## 4. 坑（实测踩过）
+
+- 终端 TTY 下直接 `doubao -p ...` / `doubao model list` / `doubao acp serve` 会报 `internal_error: 无法连接标准输入，任务未启动。详细原因：Permission denied (os error 13)`（PRoot 下 TTY 交给共享服务被拒）。**管道 stdin 正常**：`echo "hi" | doubao -p -` 能回答；`(sleep 4) | timeout 4 doubao acp serve` 会撑到超时（rc=124）。DSH Go 启动 ACP 后端就是管道 stdio，不受影响。
+- 日志里 `Failed to read /proc/sys/fs/inotify/max_user_watches` 是干扰项，不致命。
+- 日志在 `~/.local/share/doubao_cli/logs/native/doubao-*.log`，排查看它。
+- npm 11 会 warn `install-scripts`，postinstall 其实已执行，可忽略。
+
+## 5. 权限与能力边界
+
+- `--permission-mode default|auto|plan|bypass_permissions`，`-y/--yolo` = 全放行（`--dangerously-bypass-approvals-and-sandbox`）。
+- 容器里的 root 是 PRoot 假 root，不是真机 root。要碰真机：`apt install -y android-tools-adb android-tools-fastboot python3`，开无线调试后 `adb connect 127.0.0.1:<端口>`，KSU 已授权 shell 时 `adb shell su -c "命令"` 可操作 `/data/adb/modules` 等。
+- 终端是主机常驻终端，离开页面不丢、下次自动接回；只有关页签或重置本机引擎才会清掉，重置后要重装。
+
+## 6. 其他用法
+
+- `doubao`：TUI 交互
+- `echo "…" | doubao -p -`：单次任务（用管道，不要直接 `-p "…"` tty 模式）
+- `echo "…" | doubao -p - -c`：续聊
